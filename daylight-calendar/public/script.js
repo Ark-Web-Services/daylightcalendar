@@ -47,6 +47,7 @@ let choreRewards = [];
 // Session-only filters: new profiles are visible by default.
 const hiddenChoreProfileIds = new Set();
 let choreBoardSnapshot = null;
+let choreRefreshTimer = null;
 let pendingStarAwards = [];
 let pendingRewardRedemption = null;
 let showCompletedChores = true;
@@ -707,49 +708,62 @@ function initializeChoresPage() {
     }
 
     if (addChoreBtn && addChoreModal) {
-      addChoreBtn.addEventListener('click', () => {
-        console.log('[INFO] Add chore button clicked');
-        addChoreModal.classList.add('show');
-      });
+      addChoreBtn.addEventListener('click', () => openChoreForm());
       console.log('[DEBUG] Add chore button listener added');
     }
 
     if (addChoreForm) {
+      setupChoreScheduleFields(addChoreForm, 'dueDate', 'repeat');
       addChoreForm.addEventListener('submit', async (e) => {
         e.preventDefault();
-        console.log('[INFO] Add chore form submitted');
+        const editUid = addChoreForm.dataset.editUid;
         const formData = new FormData(addChoreForm);
         const choreData = Object.fromEntries(formData);
         const assignedProfileIds = [...document.querySelectorAll('#chore-assignee-options input:checked')].map(input => input.value);
         const errorElement = document.getElementById('add-chore-error');
+        const submitButton = addChoreForm.querySelector('[type="submit"]');
+        if (submitButton.disabled) return;
+        submitButton.disabled = true;
+        errorElement.textContent = '';
 
         try {
-          const response = await fetch('api/chores', {
-            method: 'POST',
+          const response = await fetch(editUid ? `api/chores/${encodeURIComponent(editUid)}` : 'api/chores', {
+            method: editUid ? 'PUT' : 'POST',
             headers: {
               'Content-Type': 'application/json'
             },
             body: JSON.stringify({
-              item: choreData.choreName,
+              item: choreData.choreName.trim(),
               assignedProfileIds,
               dueDate: choreData.dueDate || null,
+              recurrence: choreData.repeat === 'none' ? null : { frequency: choreData.repeat },
               starValue: Number(choreData.starValue),
               upForGrabs: assignedProfileIds.length === 0
             })
           });
 
           if (response.ok) {
-            console.log('[INFO] Chore added successfully');
             addChoreModal.classList.remove('show');
             addChoreForm.reset();
-            fetchAndDisplayChores(); // Refresh list
+            setupChoreScheduleFields(addChoreForm, 'dueDate', 'repeat');
+            if (editUid) {
+              choreBoardFocusUid = editUid;
+              choreMobileLane = getChoreLane((await response.json()).chore);
+            }
+            await fetchAndDisplayChores();
+            if (editUid) {
+              document.querySelector(`#chore-board [data-chore-id="${CSS.escape(editUid)}"]`)?.focus();
+              showChoreBoardMessage('Chore updated.');
+            } else addChoreBtn?.focus();
           } else {
             const data = await response.json().catch(() => ({}));
-            throw new Error(data.error || 'Unable to add this chore');
+            throw new Error(data.error || (editUid ? 'Unable to save this chore' : 'Unable to add this chore'));
           }
         } catch (error) {
-          console.error('[ERROR] Error adding chore:', error);
+          console.error('[ERROR] Error saving chore:', error);
           if (errorElement) errorElement.textContent = error.message;
+        } finally {
+          submitButton.disabled = false;
         }
       });
       console.log('[DEBUG] Add chore form listener added');
@@ -760,6 +774,11 @@ function initializeChoresPage() {
     await populateChoreAssignees();
     loadChoreSettingsDefault();
     fetchAndDisplayChores();
+    clearInterval(choreRefreshTimer);
+    choreRefreshTimer = setInterval(() => {
+      if (!document.getElementById('chore-board')) return clearInterval(choreRefreshTimer);
+      if (!document.hidden) fetchAndDisplayChores();
+    }, 60 * 1000);
   }, 100);
 }
 
@@ -779,12 +798,39 @@ async function populateChoreAssignees() {
   }
 }
 
-function renderChoreAssigneeOptions() {
+function openChoreForm(chore = null) {
+  const modal = document.getElementById('add-chore-modal');
+  const form = document.getElementById('add-chore-form');
+  if (!modal || !form) return;
+  form.reset();
+  form.dataset.editUid = chore?.uid || '';
+  form.elements.choreName.value = chore?.summary || '';
+  form.elements.dueDate.value = chore?.dueDate || (chore?.due || '').slice(0, 10);
+  form.elements.starValue.value = chore?.starValue || form.elements.starValue.defaultValue;
+  form.elements.repeat.value = chore?.recurrence?.frequency || 'none';
+  renderChoreAssigneeOptions(chore?.assignedProfileIds || []);
+  setupChoreScheduleFields(form, 'dueDate', 'repeat');
+  document.getElementById('chore-form-title').textContent = chore ? 'Edit Chore' : 'Add New Chore';
+  modal.querySelector('.chore-assignment-help').textContent = chore?.status === 'completed'
+    ? 'Leave everyone unchecked to remove the assignment. This chore will stay Done.'
+    : 'Leave everyone unchecked to put this chore in Up for Grabs.';
+  document.getElementById('add-chore-error').textContent = '';
+  form.querySelector('[type="submit"]').innerHTML = chore
+    ? '<i class="material-icons" aria-hidden="true">save</i> Save Changes'
+    : '<i class="material-icons" aria-hidden="true">add_circle</i> Add Chore';
+  document.getElementById('chore-detail-modal')?.classList.remove('show');
+  modal.classList.add('show');
+  form.elements.choreName.focus();
+}
+
+function renderChoreAssigneeOptions(selectedProfileIds) {
   const options = document.getElementById('chore-assignee-options');
   if (!options) return;
+  // Background star/profile refreshes must preserve an in-progress assignment.
+  selectedProfileIds ??= [...options.querySelectorAll('input:checked')].map(input => input.value);
   options.innerHTML = choreProfiles.length ? choreProfiles.map(profile => `
     <label class="chore-profile-option" style="--profile-color:${escapeHtml(getValidCalendarColor(profile.color))}">
-      <input type="checkbox" value="${escapeHtml(profile.id)}">
+      <input type="checkbox" value="${escapeHtml(profile.id)}" ${selectedProfileIds.includes(profile.id) ? 'checked' : ''}>
       <span class="calendar-profile-initials">${escapeHtml(getProfileInitials(profile.name))}</span>
       <span>${escapeHtml(profile.name || 'Unnamed')}</span>
     </label>`).join('') : '<span class="chore-profile-loading">No profiles yet</span>';
@@ -5629,7 +5675,8 @@ function renderChoreBoard(allChores, entityId) {
               <div class="chore-meta">
                 ${renderChoreProfiles(chore.assignedProfileIds || [])}
                 <span class="chore-stars"><i class="material-icons" aria-hidden="true">stars</i> ${Number(chore.starValue) || 1}</span>
-                ${(chore.dueDate || chore.due) ? `<span class="chore-due">Due: ${escapeHtml(formatChoreDueDate(chore.dueDate || chore.due))}</span>` : ''}
+                ${(chore.nextDueDate || chore.dueDate || chore.due) ? `<span class="chore-due">${chore.nextDueDate ? 'Next due' : 'Due'}: ${escapeHtml(formatChoreDueDate(chore.nextDueDate || chore.dueDate || chore.due))}</span>` : ''}
+                ${renderChoreRepeat(chore)}
                 ${renderChoreProgress(chore)}
               </div>
             </article>
@@ -5700,6 +5747,7 @@ function updateChoreProfileFilters() {
     status.textContent = `${count} ${count === 1 ? 'chore' : 'chores'} shown · ${!hiddenChoreProfileIds.size ? 'Everyone' : !selected ? 'Unassigned only' : `${selected} of ${choreProfiles.length} people`}`;
   }
 }
+
 function toggleChoreProfileFilter(profileId) {
   const board = document.getElementById('chore-board');
   if (board?.dataset.dragging === 'true' || board?.dataset.moving === 'true') return;
@@ -5738,6 +5786,27 @@ function choreRequest(url, options = {}) {
   });
 }
 
+function setupChoreScheduleFields(form, dateName, repeatName) {
+  const date = form.elements[dateName];
+  const repeat = form.elements[repeatName];
+  const dateLabel = form.querySelector(`label[for="${date.id}"]`);
+  const update = () => {
+    date.required = repeat.value !== 'none';
+    if (dateLabel) dateLabel.textContent = date.required ? 'First due date' : 'Due date';
+    if (date.required && !date.value) {
+      const now = new Date();
+      date.value = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+    }
+  };
+  repeat.onchange = update;
+  update();
+}
+
+function renderChoreRepeat(chore) {
+  const label = { daily: 'Every day', weekdays: 'Weekdays', weekly: 'Every week', monthly: 'Every month' }[chore.recurrence?.frequency];
+  return label ? `<span class="chore-repeat"><i class="material-icons" aria-hidden="true">repeat</i> ${label}</span>` : '';
+}
+
 function openChoreDetail(chore, entityId) {
   const modal = document.getElementById('chore-detail-modal');
   const title = document.getElementById('chore-detail-title');
@@ -5750,9 +5819,20 @@ function openChoreDetail(chore, entityId) {
   title.textContent = chore.summary || 'Chore details';
   content.innerHTML = `
     <div class="chore-detail-summary">
-      <div class="chore-meta">${renderChoreProfiles(chore.assignedProfileIds || [])}<span class="chore-stars"><i class="material-icons" aria-hidden="true">stars</i> ${Number(chore.starValue) || 1}</span>${(chore.dueDate || chore.due) ? `<span class="chore-due">Due: ${escapeHtml(formatChoreDueDate(chore.dueDate || chore.due))}</span>` : ''}</div>
+      <div class="chore-meta">${renderChoreProfiles(chore.assignedProfileIds || [])}<span class="chore-stars"><i class="material-icons" aria-hidden="true">stars</i> ${Number(chore.starValue) || 1}</span>${renderChoreRepeat(chore)}</div>
       <p class="subtask-summary">${subtasks.length ? `${done}/${subtasks.length} steps complete` : 'No steps yet'}</p>
     </div>
+    <form class="chore-schedule-form" data-detail-schedule>
+      <h4>Schedule</h4>
+      <div class="chore-schedule-fields">
+        <div class="form-group"><label for="detail-due-date">Due date</label><input type="date" id="detail-due-date" name="dueDate" value="${escapeHtml(chore.dueDate || (chore.due || '').slice(0, 10))}"></div>
+        <div class="form-group"><label for="detail-repeat">Repeat</label><select id="detail-repeat" name="repeat" aria-describedby="detail-schedule-help">${[['none', 'Does not repeat'], ['daily', 'Every day'], ['weekdays', 'Every weekday (Mon–Fri)'], ['weekly', 'Every week'], ['monthly', 'Every month']].map(([value, label]) => `<option value="${value}" ${value === (chore.recurrence?.frequency || 'none') ? 'selected' : ''}>${label}</option>`).join('')}</select></div>
+      </div>
+      <p id="detail-schedule-help" class="chore-schedule-help">${chore.nextDueDate ? `Returns to To Do on ${escapeHtml(formatChoreDueDate(chore.nextDueDate))}. ` : ''}Completed repeating chores return on their next due date with steps reset. Missed dates stay as one chore.</p>
+      <p class="form-error" data-schedule-error role="alert"></p>
+      <p class="chore-schedule-help" data-schedule-status role="status"></p>
+      <div class="form-actions"><button type="submit" class="btn btn-secondary">Save Schedule</button></div>
+    </form>
     <section class="chore-detail-subtasks" aria-label="Subtasks for ${escapeHtml(chore.summary)}">
       ${subtasks.length ? `<ul>${subtasks.map((subtask, index) => `<li class="chore-detail-subtask${subtask.checked ? ' is-checked' : ''}">
         <button type="button" class="btn-icon" data-detail-subtask-toggle="${escapeHtml(subtask.id)}" aria-label="${subtask.checked ? 'Mark incomplete' : 'Mark complete'}: ${escapeHtml(subtask.text)}"><i class="material-icons" aria-hidden="true">${subtask.checked ? 'check_circle' : 'radio_button_unchecked'}</i></button>
@@ -5761,6 +5841,7 @@ function openChoreDetail(chore, entityId) {
       </li>`).join('')}</ul>` : ''}
       <form class="subtask-add-form" data-detail-add-subtask><label class="sr-only" for="detail-subtask-new">Add a step</label><input id="detail-subtask-new" name="text" maxlength="160" placeholder="Add a step"><button type="submit" class="btn btn-secondary">Add step</button></form>
     </section>`;
+  setupChoreScheduleFields(content.querySelector('[data-detail-schedule]'), 'dueDate', 'repeat');
 
   setupChoreDetailControls(content, chore, entityId);
 
@@ -5797,6 +5878,26 @@ function openChoreDetail(chore, entityId) {
     } catch (error) { console.error('Unable to update subtask:', error); }
   };
   content.onsubmit = async event => {
+    const scheduleForm = event.target.closest('[data-detail-schedule]');
+    if (scheduleForm) {
+      event.preventDefault();
+      const button = scheduleForm.querySelector('[type="submit"]');
+      const error = scheduleForm.querySelector('[data-schedule-error]');
+      if (button.disabled) return;
+      button.disabled = true;
+      error.textContent = '';
+      try {
+        await choreRequest(`api/chores/${encodeURIComponent(uid)}/schedule`, {
+          method: 'PUT',
+          body: JSON.stringify({ dueDate: scheduleForm.elements.dueDate.value || null, recurrence: scheduleForm.elements.repeat.value === 'none' ? null : { frequency: scheduleForm.elements.repeat.value } })
+        });
+        await refresh();
+        const status = content.querySelector('[data-schedule-status]');
+        status.textContent = 'Schedule saved.';
+      } catch (err) { error.textContent = err.message; }
+      finally { button.disabled = false; }
+      return;
+    }
     const form = event.target.closest('[data-detail-add-subtask]');
     if (!form) return;
     event.preventDefault();
@@ -6109,7 +6210,12 @@ async function loadChoreSettingsDefault() {
     if (!response.ok) return;
     const settings = await response.json();
     const starValue = document.getElementById('starValue');
-    if (starValue) starValue.value = settings.defaultStarValue;
+    if (starValue) {
+      const currentValue = starValue.value;
+      starValue.defaultValue = settings.defaultStarValue;
+      starValue.value = document.getElementById('add-chore-modal')?.classList.contains('show')
+        ? currentValue : settings.defaultStarValue;
+    }
   } catch (error) { console.error('Unable to load chore settings:', error); }
 }
 

@@ -16,12 +16,12 @@
   </div>
 </header>
 <div class="content-scrollable">
-  <!-- Add Chore Modal/Form -->
-  <div id="add-chore-modal" class="modal">
+  <!-- Shared create and edit chore form -->
+  <div id="add-chore-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="chore-form-title">
     <div class="modal-content">
       <div class="modal-header">
-        <h3>Add New Chore</h3>
-        <button class="modal-close">&times;</button>
+        <h3 id="chore-form-title">Add New Chore</h3>
+        <button class="modal-close" type="button" aria-label="Close">&times;</button>
       </div>
       <div class="modal-body">
         <form id="add-chore-form">
@@ -37,14 +37,27 @@
               <div id="chore-assignee-options" class="chore-profile-options" aria-label="Assign chore to profiles"></div>
             </div>
             <p class="chore-assignment-help">Leave everyone unchecked to put this chore in Up for Grabs.</p>
+          </div>
+          <div class="chore-schedule-fields">
             <div class="form-group">
-              <label for="dueDate">Due Date</label>
-              <input type="date" id="dueDate" name="dueDate">
+              <label for="chore-repeat">Repeat</label>
+              <select id="chore-repeat" name="repeat" aria-describedby="chore-repeat-help">
+                <option value="none">Does not repeat</option>
+                <option value="daily">Every day</option>
+                <option value="weekdays">Every weekday (Mon–Fri)</option>
+                <option value="weekly">Every week</option>
+                <option value="monthly">Every month</option>
+              </select>
             </div>
             <div class="form-group">
-              <label for="starValue">Stars</label>
-              <input type="number" id="starValue" name="starValue" min="1" step="1" value="1" required>
+              <label for="dueDate">Due date</label>
+              <input type="date" id="dueDate" name="dueDate" aria-describedby="chore-repeat-help">
             </div>
+          </div>
+          <p id="chore-repeat-help" class="chore-schedule-help">Repeating chores need a first due date. After completion, they return on their next due date.</p>
+          <div class="form-group">
+            <label for="starValue">Stars</label>
+            <input type="number" id="starValue" name="starValue" min="1" step="1" value="1" required>
           </div>
           <div id="add-chore-error" class="form-error" role="alert"></div>
           <div class="form-actions">

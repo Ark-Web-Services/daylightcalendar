@@ -35,6 +35,7 @@ const {
 const { mountMcpServer } = require('./scripts/mcp-server');
 const { HaWebSocketClient } = require('./scripts/ha-websocket-client');
 const { createChoreTodoService } = require('./scripts/chore-todo-service');
+const { validateSchedule, normalizeRecurrence, nextDueDate } = require('./scripts/chore-schedule');
 const {
   VoiceError,
   createPanelController,
@@ -1006,6 +1007,8 @@ async function initializeApp() {
         ? meta.starValue : settings.defaultStarValue,
       upForGrabs: assignedProfileIds.length === 0,
       dueDate: typeof meta.dueDate === 'string' && meta.dueDate ? meta.dueDate : null,
+      recurrence: meta.recurrence || null,
+      nextDueDate: typeof meta.nextDueDate === 'string' ? meta.nextDueDate : null,
       createdAt: typeof meta.createdAt === 'string' ? meta.createdAt : new Date().toISOString(),
       lastStatus: typeof meta.lastStatus === 'string' ? meta.lastStatus : null,
       completionKey: typeof meta.completionKey === 'string' ? meta.completionKey : null,
@@ -1590,8 +1593,13 @@ async function initializeApp() {
     return profileIds.every(id => validIds.has(id));
   }
 
-  async function processChoreCompletions(items) {
+  async function syncChores() {
     return withHouseholdStorageLock(async () => {
+      // Fetch inside the lock so concurrent refreshes cannot replay an old completion.
+      const result = await fetchTodoItems();
+      if (result.error) throw new Error(result.error);
+      const items = result.items || [];
+      const today = getServerLocalDate();
       const settings = readChoreSettings();
       const metaByUid = readChoreMeta();
       const ledger = readStarsLedger();
@@ -1606,7 +1614,8 @@ async function initializeApp() {
 
         if (transitionedToComplete) {
           const completedAt = item.completed_at || item.completedAt || new Date().toISOString();
-          const completionKey = `${item.uid}:${completedAt}`;
+          const completionKey = meta.recurrence && meta.dueDate
+            ? `${item.uid}:scheduled:${meta.dueDate}` : `${item.uid}:${completedAt}`;
           meta.completionKey = completionKey;
           meta.assignedProfileIds.forEach(profileId => {
             const alreadyRecorded = ledger.some(entry => entry.profileId === profileId &&
@@ -1625,7 +1634,19 @@ async function initializeApp() {
           });
         }
 
-        if (!existing || meta.lastStatus !== item.status || meta.completionKey !== existing.completionKey) {
+        if (item.status === 'completed' && meta.recurrence && !meta.nextDueDate) {
+          meta.nextDueDate = nextDueDate(meta.dueDate, meta.recurrence, today);
+        }
+        if (item.status !== 'completed' && meta.nextDueDate) {
+          // Recover if HA reopened the item just before the add-on restarted.
+          if (meta.nextDueDate <= today) {
+            meta.dueDate = meta.nextDueDate;
+            meta.subtasks = meta.subtasks.map(subtask => ({ ...subtask, checked: false }));
+          }
+          meta.nextDueDate = null;
+        }
+
+        if (!existing || meta.lastStatus !== item.status || meta.completionKey !== existing.completionKey || meta.nextDueDate !== existing.nextDueDate) {
           meta.lastStatus = item.status;
           metaByUid[item.uid] = meta;
           metaChanged = true;
@@ -1634,14 +1655,34 @@ async function initializeApp() {
 
       if (metaChanged) writeJsonFile('chore_meta.json', metaByUid);
       if (ledgerChanged) writeJsonFile('stars.json', ledger);
-      return { metaByUid, settings };
+
+      // Save awards before reopening an occurrence. A failed HA update can safely
+      // retry without awarding the previous completion again.
+      for (const item of items) {
+        const meta = metaByUid[item.uid];
+        if (item.status !== 'completed' || !meta?.recurrence || !meta.nextDueDate || meta.nextDueDate > today) continue;
+        if (!isStandaloneDev) {
+          await callHaApi('/services/todo/update_item', {
+            method: 'POST',
+            body: JSON.stringify({ entity_id: result.entityId, item: item.uid, status: 'needs_action' })
+          });
+        }
+        item.status = 'needs_action';
+        delete item.completed_at;
+        delete item.completedAt;
+        meta.dueDate = meta.nextDueDate;
+        meta.nextDueDate = null;
+        meta.lastStatus = 'needs_action';
+        meta.completionKey = null;
+        meta.subtasks = meta.subtasks.map(subtask => ({ ...subtask, checked: false }));
+        writeJsonFile('chore_meta.json', metaByUid);
+      }
+      return { result, metaByUid, settings };
     });
   }
 
   async function getMergedChores() {
-    const result = await fetchTodoItems();
-    if (result.error) throw new Error(result.error);
-    const { metaByUid } = await processChoreCompletions(result.items || []);
+    const { result, metaByUid } = await syncChores();
     const settings = readChoreSettings();
     return (result.items || []).map(item => ({
       ...item,
@@ -3299,11 +3340,7 @@ async function initializeApp() {
   // API Endpoints for Chores (Todo Lists)
   app.get('/api/chores', async (req, res) => {
     try {
-      const result = await fetchTodoItems();
-      if (result.error) {
-        return res.status(500).json(result);
-      }
-      const { metaByUid } = await processChoreCompletions(result.items || []);
+      const { result, metaByUid } = await syncChores();
       const settings = readChoreSettings();
       res.json({
         ...result,
@@ -3319,7 +3356,9 @@ async function initializeApp() {
   });
 
   app.post('/api/chores', async (req, res) => {
-    const { item, entityId, assignedProfileIds = [], starValue, dueDate, upForGrabs } = req.body;
+    const { item, entityId, assignedProfileIds = [], starValue, dueDate, upForGrabs, recurrence } = req.body;
+    const scheduleError = validateSchedule(dueDate, recurrence);
+    if (scheduleError) return res.status(400).json({ error: scheduleError });
     if (!item) {
       return res.status(400).json({ error: 'Item title is required' });
     }
@@ -3372,6 +3411,7 @@ async function initializeApp() {
             assignedProfileIds,
             starValue,
             dueDate,
+            recurrence: normalizeRecurrence(recurrence, dueDate),
             upForGrabs: upForGrabs === true && assignedProfileIds.length === 0,
             createdAt: new Date().toISOString(),
             lastStatus: created.status || 'needs_action'
@@ -3383,6 +3423,65 @@ async function initializeApp() {
       res.json({ success: true, uid: created?.uid || null, metadataSaved });
     } catch (error) {
       console.error('[ERROR] Error in POST /api/chores:', error.message);
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  // Save an existing chore's title and metadata as one validated edit.
+  app.put('/api/chores/:uid', async (req, res) => {
+    const { item, assignedProfileIds, starValue, dueDate, recurrence } = req.body;
+    if (item !== undefined && (typeof item !== 'string' || !item.trim())) {
+      return res.status(400).json({ error: 'Chore name is required' });
+    }
+    if (assignedProfileIds !== undefined && (!Array.isArray(assignedProfileIds) || !(await validateProfileIds(assignedProfileIds)))) {
+      return res.status(400).json({ error: 'One or more assigned profiles are unknown' });
+    }
+    if (starValue !== undefined && (!Number.isInteger(starValue) || starValue <= 0)) {
+      return res.status(400).json({ error: 'Star value must be a positive integer' });
+    }
+    try {
+      // Settle any completion using its original owners and star value first.
+      await syncChores();
+      const saved = await withHouseholdStorageLock(async () => {
+        const result = await fetchTodoItems();
+        if (result.error) throw new Error(result.error);
+        const chore = result.items.find(candidate => candidate.uid === req.params.uid);
+        if (!chore) return { status: 404, error: 'This chore no longer exists. Refresh the board.' };
+        const meta = readChoreMeta();
+        const current = normalizeChoreMeta(meta[chore.uid]);
+        const effectiveDueDate = dueDate === undefined ? current.dueDate : (dueDate === '' ? null : dueDate);
+        const effectiveRecurrence = recurrence === undefined ? current.recurrence : recurrence;
+        const scheduleError = validateSchedule(effectiveDueDate, effectiveRecurrence);
+        if (scheduleError) return { status: 400, error: scheduleError };
+        const normalizedRecurrence = normalizeRecurrence(effectiveRecurrence, effectiveDueDate,
+          effectiveDueDate === current.dueDate ? current.recurrence : null);
+        const scheduleChanged = effectiveDueDate !== current.dueDate ||
+          JSON.stringify(normalizedRecurrence) !== JSON.stringify(current.recurrence);
+        const summary = item === undefined ? chore.summary : item.trim();
+        if (summary !== chore.summary) {
+          if (isStandaloneDev) chore.summary = summary;
+          else await callHaApi('/services/todo/update_item', {
+            method: 'POST',
+            body: JSON.stringify({ entity_id: result.entityId, item: chore.uid, rename: summary })
+          });
+        }
+        const owners = assignedProfileIds === undefined ? current.assignedProfileIds : [...new Set(assignedProfileIds)];
+        meta[chore.uid] = {
+          ...current, assignedProfileIds: owners, upForGrabs: owners.length === 0,
+          starValue: starValue ?? current.starValue, dueDate: effectiveDueDate,
+          recurrence: normalizedRecurrence,
+          nextDueDate: scheduleChanged
+            ? (chore.status === 'completed' && normalizedRecurrence
+              ? nextDueDate(effectiveDueDate, normalizedRecurrence, getServerLocalDate()) : null)
+            : current.nextDueDate
+        };
+        writeJsonFile('chore_meta.json', meta);
+        return { success: true, chore: { ...chore, summary, ...meta[chore.uid] } };
+      });
+      if (saved.error) return res.status(saved.status).json({ error: saved.error });
+      res.json(saved);
+    } catch (error) {
+      console.error('[ERROR] Error editing chore:', error.message);
       res.status(500).json({ error: error.message });
     }
   });
@@ -3400,15 +3499,52 @@ async function initializeApp() {
       const saved = await withHouseholdStorageLock(async () => {
         const settings = readChoreSettings();
         const meta = readChoreMeta();
-        meta[uid] = normalizeChoreMeta({ ...meta[uid], assignedProfileIds, starValue, dueDate, upForGrabs: upForGrabs === true && assignedProfileIds.length === 0 }, settings);
+        const current = normalizeChoreMeta(meta[uid], settings);
+        const effectiveDueDate = dueDate === undefined ? current.dueDate : dueDate;
+        const scheduleError = validateSchedule(effectiveDueDate, current.recurrence);
+        if (scheduleError) return { error: scheduleError };
+        const scheduleChanged = effectiveDueDate !== current.dueDate;
+        meta[uid] = normalizeChoreMeta({
+          ...current, assignedProfileIds, starValue, dueDate: effectiveDueDate,
+          recurrence: normalizeRecurrence(current.recurrence, effectiveDueDate, scheduleChanged ? null : current.recurrence),
+          nextDueDate: scheduleChanged ? null : current.nextDueDate,
+          upForGrabs: upForGrabs === true && assignedProfileIds.length === 0
+        }, settings);
         writeJsonFile('chore_meta.json', meta);
         return meta[uid];
       });
+      if (saved.error) return res.status(400).json(saved);
       res.json(saved);
     } catch (error) {
       console.error('[ERROR] Error saving chore metadata:', error.message);
       res.status(500).json({ error: error.message });
     }
+  });
+
+  app.put('/api/chores/:uid/schedule', async (req, res) => {
+    const { dueDate = null, recurrence = null } = req.body;
+    const scheduleError = validateSchedule(dueDate, recurrence);
+    if (scheduleError) return res.status(400).json({ error: scheduleError });
+    try {
+      const saved = await withHouseholdStorageLock(async () => {
+        const result = await fetchTodoItems();
+        if (result.error) throw new Error(result.error);
+        const item = result.items.find(candidate => candidate.uid === req.params.uid);
+        if (!item) return null;
+        const meta = readChoreMeta();
+        const current = normalizeChoreMeta(meta[item.uid]);
+        const previousRecurrence = current.dueDate === dueDate ? current.recurrence : null;
+        current.dueDate = dueDate || null;
+        current.recurrence = normalizeRecurrence(recurrence, dueDate, previousRecurrence);
+        current.nextDueDate = item.status === 'completed' && current.recurrence
+          ? nextDueDate(current.dueDate, current.recurrence, getServerLocalDate()) : null;
+        meta[item.uid] = current;
+        writeJsonFile('chore_meta.json', meta);
+        return current;
+      });
+      if (!saved) return res.status(404).json({ error: 'Chore not found' });
+      res.json(saved);
+    } catch (error) { res.status(500).json({ error: error.message }); }
   });
 
   // All board movements share one serialized path, including assignment and HA status.
@@ -3582,6 +3718,7 @@ async function initializeApp() {
           if (status === 'needs_action') delete todo.completed_at;
         }
         if (item && item !== itemId) todo.summary = item;
+        await syncChores();
         return res.json({ success: true });
       }
       const payload = {
@@ -3615,6 +3752,7 @@ async function initializeApp() {
         body: JSON.stringify(payload)
       });
 
+      await syncChores();
       res.json({ success: true });
     } catch (error) {
       console.error('[ERROR] Error in PATCH /api/chores:', error.message);
@@ -4818,6 +4956,12 @@ async function initializeApp() {
     }
 
     console.log("[INFO] Development mode: " + (config.development_mode ? "ENABLED" : "DISABLED"));
+
+    const refreshChoreSchedules = () => syncChores().catch(error => console.warn('[CHORES] Schedule refresh failed:', error.message));
+    refreshChoreSchedules();
+    const choreScheduleTimer = setInterval(refreshChoreSchedules, 60 * 1000);
+    choreScheduleTimer.unref();
+    server.on('close', () => clearInterval(choreScheduleTimer));
 
     // Home Assistant automations reach the wall panel through this event.
     if (!isStandaloneDev) {

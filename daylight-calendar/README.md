@@ -112,7 +112,7 @@ If your display shows a command line instead of the calendar:
 The Daylight Calendar features an intuitive tabbed interface with the following sections:
 
 - **Calendar:** View and manage your Home Assistant calendar events
-- **Chores:** Interactive Kanban board for household task management
+- **Chores:** Interactive Kanban board for household task management. Set a due date for a one-time chore, or repeat daily, on weekdays, weekly, or monthly. Change or stop a schedule from chore details. Completed repeating chores return to To Do on their next due date with steps reset; missed dates stay as one outstanding chore. Monthly chores keep their original day, using the last day in shorter months. Schedules follow the add-on server's local date and refresh every minute while the add-on is running.
 - **Meals:** Weekly meal planning with recipe book integration
 - **Games:** Entertainment section with embedded games
 - **Settings:** Configure themes, display settings, and user profiles

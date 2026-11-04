@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.1.9.45] - 2026-11-04
+
+Tap a chore to open its assignment, reassignment, editing and movement controls.
+Cards stay compact without permanent action rows. Existing chores, including
+completed chores, can change name, assignees, stars, due date and repeat schedule.
+Edits preserve subtasks and awarded stars, and failed saves keep the form open.
+
+Chores can repeat daily, on weekdays, weekly or monthly. Completed repeating chores
+return on their next due date with steps reset, without creating missed duplicates.
+Monthly schedules retain their original day across shorter months.
+
 ## [1.1.9.44] - 2026-11-04
 
 Names at the top of the Chore Board now toggle each person’s chores on and off.

@@ -5155,6 +5155,16 @@ button.meal-slot.has-meal:focus-visible {
 .chore-progress .material-icons { font-size: 1rem; }
 .chore-detail-summary { padding-bottom: var(--md-space-3); border-bottom: 1px solid var(--md-outline-variant); }
 .chore-detail-summary .subtask-summary { margin: var(--md-space-2) 0 0; }
+.chore-repeat { display: inline-flex; align-items: center; gap: var(--md-space-1); color: var(--md-on-surface-variant); font-size: 0.85rem; }
+.chore-repeat .material-icons { font-size: 1rem; }
+.chore-schedule-form { padding-block: var(--md-space-3); border-bottom: 1px solid var(--md-outline-variant); }
+.chore-schedule-form h4 { margin: 0 0 var(--md-space-3); color: var(--md-on-surface); }
+.chore-schedule-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: var(--md-space-3); }
+.chore-schedule-fields .form-group { min-width: 0; margin-bottom: 0; }
+.chore-schedule-help { color: var(--md-on-surface-variant); font-size: 0.875rem; line-height: 1.5; margin: var(--md-space-2) 0; }
+.chore-schedule-form input[type="date"] { width: 100%; box-sizing: border-box; min-height: 44px; }
+#add-chore-form input:not([type="checkbox"]), #add-chore-form select, .chore-schedule-form select { box-sizing: border-box; max-width: 100%; }
+.chore-schedule-form [data-schedule-status]:empty { display: none; }
 .chore-detail-subtasks { display: grid; gap: var(--md-space-3); padding-top: var(--md-space-3); }
 .chore-detail-subtasks ul { display: grid; gap: var(--md-space-2); margin: 0; padding: 0; list-style: none; }
 .chore-detail-subtask { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: center; gap: var(--md-space-1); }

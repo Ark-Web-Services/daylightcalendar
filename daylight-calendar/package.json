@@ -9,7 +9,8 @@
     "build": "webpack --mode production --env production",
     "clean": "bash ../.devcontainer/scripts/cleanup.sh",
     "validate": "bash ../.devcontainer/scripts/validate.sh",
-    "test": "node scripts/test-voice.js"
+    "test": "node scripts/test-voice.js",
+    "test:chores": "node scripts/test-chores.js && node scripts/test-chore-moves.js && node scripts/test-chore-schedules.js"
   },
   "repository": {
     "type": "git",

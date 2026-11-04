@@ -19,6 +19,7 @@ async function main() {
   let malformed = false;
   let rejectSave = false;
   let addCalls = 0;
+  let updateCalls = 0;
   let reads = 0;
   const ha = http.createServer(async (req, res) => {
     const chunks = [];
@@ -40,6 +41,14 @@ async function main() {
       assert.equal(body.entity_id, entityId);
       if (rejectSave) { res.writeHead(400); return res.end(JSON.stringify({ message: 'Save rejected by HA' })); }
       items.push({ uid: `saved-${items.length + 1}`, summary: body.item, status: 'needs_action' });
+      return res.end('[]');
+    }
+    if (req.url === '/api/services/todo/update_item') {
+      updateCalls++;
+      assert.equal(body.entity_id, entityId);
+      assert.equal(body.item, 'saved-2', 'Rename identifies the existing chore by UID');
+      if (rejectSave) { res.writeHead(400); return res.end(JSON.stringify({ message: 'Save rejected by HA' })); }
+      items.find(item => item.uid === body.item).summary = body.rename;
       return res.end('[]');
     }
     res.end('[]');
@@ -98,6 +107,32 @@ async function main() {
     assert.equal(items.length, 2);
     console.log('PASS rejected HA saves report an error and are not retried');
     rejectSave = false;
+
+    const edit = async body => {
+      const response = await fetch(base + '/api/chores/saved-2', { method: 'PUT',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      return { status: response.status, body: await response.json() };
+    };
+    result = await edit({ item: 'Vacuum upstairs', assignedProfileIds: [], starValue: 4,
+      dueDate: '2099-01-31', recurrence: { frequency: 'monthly' } });
+    assert.equal(result.status, 200);
+    assert.equal(result.body.chore.summary, 'Vacuum upstairs');
+    assert.equal(updateCalls, 1);
+    const metaPath = path.join(temp, 'chore_meta.json');
+    const savedMeta = fs.readFileSync(metaPath, 'utf8');
+    result = await edit({ item: 'Invalid rename', dueDate: '2026-02-30' });
+    assert.equal(result.status, 400);
+    assert.equal(updateCalls, 1, 'Validate metadata before renaming in HA');
+    assert.equal(fs.readFileSync(metaPath, 'utf8'), savedMeta);
+    rejectSave = true;
+    result = await edit({ item: 'Rejected rename', starValue: 9 });
+    assert.equal(result.status, 500);
+    assert.match(result.body.error, /Save rejected/);
+    assert.equal(updateCalls, 2, 'Failed edits are not retried');
+    assert.equal(fs.readFileSync(metaPath, 'utf8'), savedMeta, 'HA rejection does not save new metadata');
+    assert.equal(items[1].summary, 'Vacuum upstairs');
+    rejectSave = false;
+    console.log('PASS existing chore edits use HA rename by UID, validate first, and preserve metadata on failure');
 
     result = await request('POST', { item: 'Wrong list', entityId: 'todo.shopping_list' });
     assert.equal(result.status, 400);

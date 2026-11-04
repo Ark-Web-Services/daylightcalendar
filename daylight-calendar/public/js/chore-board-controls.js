@@ -101,9 +101,11 @@ function createChoreActions(chore, afterSave) {
   const currentLane = getChoreLane(chore);
   const assigned = (chore.assignedProfileIds || []).length > 0;
   actions.innerHTML = `
+    <button type="button" class="btn btn-secondary chore-edit-button" aria-label="Edit ${escapeHtml(chore.summary)}"><i class="material-icons" aria-hidden="true">edit</i><span>Edit</span></button>
     ${chore.status !== 'completed' ? `<button type="button" class="btn btn-secondary chore-assign-button" aria-label="${assigned ? 'Reassign' : 'Assign'} ${escapeHtml(chore.summary)}"><i class="material-icons" aria-hidden="true">person_add</i><span>${assigned ? 'Reassign' : 'Assign'}</span></button>` : ''}
     <label class="chore-move-field"><span>Move to</span><select aria-label="Move ${escapeHtml(chore.summary)} to">${Object.entries(choreLaneNames).map(([value, label]) => `<option value="${value}" ${currentLane === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>`;
-  actions.querySelector('button')?.addEventListener('click', () => openChoreAssignment(chore, afterSave));
+  actions.querySelector('.chore-edit-button').addEventListener('click', () => openChoreForm(chore));
+  actions.querySelector('.chore-assign-button')?.addEventListener('click', () => openChoreAssignment(chore, afterSave));
   const select = actions.querySelector('select');
   select.addEventListener('change', () => {
     const lane = select.value;
@@ -166,11 +168,10 @@ function setupChoreBoardControls(board, chores) {
     const chore = byId.get(card.dataset.choreId);
     if (!chore) continue;
     card.draggable = true;
-    card.append(createChoreActions(chore));
     const handle = document.createElement('button');
     handle.type = 'button';
     handle.className = 'chore-drag-handle';
-    handle.setAttribute('aria-label', `Drag ${chore.summary} to a column, or use Move to`);
+    handle.setAttribute('aria-label', `Drag ${chore.summary} to a column, or open chore details to move it`);
     handle.innerHTML = '<i class="material-icons" aria-hidden="true">drag_indicator</i>';
     card.querySelector('.chore-header').prepend(handle);
     card.ondragstart = event => {
