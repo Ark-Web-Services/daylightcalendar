@@ -4617,32 +4617,57 @@ button.meal-slot.has-meal:focus-visible {
   white-space: nowrap;
 }
 
-/* Calendar fetch indicator. Events used to blink out on refresh with no feedback,
-   which read as data loss rather than a reload. */
-#calendar.calendar-loading {
-  position: relative;
+.calendar-sync {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--md-space-2);
+  min-width: 0;
+  margin-inline-start: auto;
 }
 
-#calendar.calendar-loading::after {
-  content: "Updating…";
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 5;
-  padding: 4px 10px;
-  border-radius: 12px;
-  font-size: 0.75rem;
-  font-weight: 500;
+#calendar-sync-status {
   color: var(--md-on-surface-variant);
-  background: var(--md-surface-variant);
-  border: 1px solid var(--md-outline);
-  pointer-events: none;
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
 }
 
-/* Keep existing events visible while the next fetch is in flight. */
-#calendar.calendar-loading .fc-event {
-  opacity: 0.65;
-  transition: opacity 120ms ease;
+#calendar-sync-status[data-state="error"] {
+  padding: var(--md-space-1) var(--md-space-2);
+  border-radius: var(--md-shape-small);
+  color: var(--md-on-error-container);
+  background: var(--md-error-container);
+}
+.calendar-users[hidden] { display: none; }
+
+/* Give actionable errors their own row so family filters retain their space. */
+.calendar-toolbar.calendar-sync-error { flex-wrap: wrap; gap: var(--md-space-1); }
+.calendar-sync-error .calendar-sync { flex: 1 1 100%; }
+
+.calendar-refresh-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: var(--md-space-1);
+  min-height: 44px;
+  padding: var(--md-space-2);
+  border: 1px solid var(--md-outline);
+  border-radius: var(--md-shape-small);
+  background: var(--md-surface-1);
+  color: var(--md-on-surface);
+  font: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.calendar-refresh-button:hover { background: var(--md-surface-variant); }
+.calendar-refresh-button:disabled { opacity: 0.65; cursor: wait; }
+.calendar-refresh-button:focus-visible { outline: 3px solid var(--md-primary); outline-offset: 2px; }
+
+@media (max-width: 800px) {
+  #calendar-content .calendar-toolbar { flex-wrap: wrap; gap: var(--md-space-1); }
+  .calendar-sync { flex: 1 1 100%; }
 }
 
 

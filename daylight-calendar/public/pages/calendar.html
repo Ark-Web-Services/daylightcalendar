@@ -6,7 +6,7 @@
     <button type="button" class="calendar-topbar-button" data-calendar-action="next" aria-label="Next period"><i class="material-icons" aria-hidden="true">chevron_right</i></button>
     <button type="button" class="calendar-today-button" data-calendar-action="today">Today</button>
   </div>
-  <h1 id="calendar-view-title" class="calendar-view-title" aria-live="polite">Loading…</h1>
+  <h1 id="calendar-view-title" class="calendar-view-title" aria-live="polite">Calendar</h1>
   <div class="calendar-topbar-end">
     <button type="button" id="door-check-button" class="calendar-door-button" hidden>
       <i class="material-icons" aria-hidden="true">door_front</i>
@@ -32,6 +32,12 @@
     <div id="user-toggles" class="user-toggle-icons">
       <!-- User icons will be populated by JavaScript -->
     </div>
+  </div>
+  <div class="calendar-sync">
+    <span id="calendar-sync-status" role="status" aria-live="polite" aria-atomic="true">Loading events…</span>
+    <button type="button" id="calendar-refresh" class="calendar-refresh-button">
+      <i class="material-icons" aria-hidden="true">refresh</i><span>Refresh</span>
+    </button>
   </div>
 </div>
 <main>

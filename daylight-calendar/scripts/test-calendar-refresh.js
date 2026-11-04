@@ -21,16 +21,24 @@ const calendarHtml = fs.readFileSync(path.join(publicDir, 'pages/calendar.html')
 async function fixture(browser, time, view = 'timeGridDay', timezoneId = 'America/New_York') {
   const page = await browser.newPage({ timezoneId, viewport: { width: 1280, height: 800 } });
   const errors = [];
+  page.calendarRequests = 0;
+  page.discoveryRequests = 0;
   page.on('pageerror', error => errors.push(error.message));
   await page.route('http://daylight.test/**', route => {
     const url = new URL(route.request().url());
     if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: indexHtml });
+    if (url.pathname === '/api/calendar') {
+      page.calendarRequests++;
+      if (page.calendarReply) return page.calendarReply(route);
+    }
+    if (url.pathname === '/api/ha/calendars') page.discoveryRequests++;
     const json = url.pathname === '/api/ha/calendars' ? [{ entity_id: 'calendar.test' }]
       : url.pathname === '/api/calendar' ? [] : {};
     return route.fulfill({ json });
   });
   await page.goto('http://daylight.test/');
-  await page.clock.install({ time: new Date(time) });
+  await page.clock.install({ time: new Date(new Date(time).getTime() - 1000) });
+  await page.clock.pauseAt(new Date(time));
   await page.locator('#calendar-content').evaluate((frame, html) => { frame.innerHTML = html; }, calendarHtml);
   for (const name of ['fullcalendar.min.css', 'styles.css']) {
     await page.addStyleTag({ path: path.join(publicDir, name) });
@@ -55,6 +63,7 @@ async function fixture(browser, time, view = 'timeGridDay', timezoneId = 'Americ
     const refetch = calendar.refetchEvents.bind(calendar);
     calendar.refetchEvents = () => { window.eventRefreshes += 1; return refetch(); };
   }, view);
+  await page.waitForFunction(() => calendarEventRequests.size === 0 && calendarSyncState.phase === 'ready');
   page.testErrors = errors;
   return page;
 }
@@ -164,6 +173,144 @@ async function main() {
       assert.equal((await snapshot(page)).refreshes, 1);
       await page.clock.fastForward(5 * 60 * 1000);
       assert.equal((await snapshot(page)).refreshes, 2);
+    });
+
+    const event = title => [{ id: 'saved', title, start: '2026-10-26', allDay: true }];
+    async function seedEvents(page) {
+      page.calendarReply = route => route.fulfill({ json: event('Family dinner') });
+      await page.locator('#calendar-refresh').click();
+      await page.waitForFunction(() => calendarSyncState.phase === 'ready');
+      assert.equal(await page.locator('.fc-event').count(), 1);
+    }
+
+    await check('recent events survive repeated tab switches without requests', '2026-10-26T12:00:00-04:00', 'timeGridDay', async page => {
+      await seedEvents(page);
+      const before = [page.calendarRequests, page.discoveryRequests];
+      await page.evaluate(() => { window.savedCalendar = calendar; });
+      for (let i = 0; i < 5; i++) {
+        await page.locator('[data-tab-target="chores-content"]').click();
+        await page.locator('[data-tab-target="calendar-content"]').click();
+      }
+      assert.deepEqual([page.calendarRequests, page.discoveryRequests], before);
+      assert.equal(await page.evaluate(() => calendar === window.savedCalendar), true);
+      assert.equal(await page.locator('.fc-event').isVisible(), true);
+      assert.equal(await page.locator('#calendar').getAttribute('aria-busy'), 'false');
+    });
+
+    await check('forced refresh retains events, reports loading, and coalesces requests', '2026-10-26T12:00:00-04:00', 'timeGridDay', async page => {
+      await seedEvents(page);
+      let pending;
+      page.calendarReply = route => { pending = route; };
+      const requests = page.calendarRequests;
+      await page.locator('#calendar-refresh').click();
+      await page.waitForFunction(() => calendarSyncState.phase === 'loading');
+      assert.match(await page.locator('#calendar-sync-status').textContent(), /Updating events/);
+      assert.equal(await page.locator('#calendar-refresh').isDisabled(), true);
+      assert.equal(await page.locator('.fc-event').isVisible(), true);
+      await page.evaluate(() => { calendar.refetchEvents(); calendar.refetchEvents(); });
+      assert.equal(page.calendarRequests, requests + 1);
+      await pending.fulfill({ json: event('Updated dinner') });
+      await page.waitForFunction(() => calendarSyncState.phase === 'ready');
+      assert.match(await page.locator('.fc-event').textContent(), /Updated dinner/);
+      assert.equal(await page.locator('#calendar-refresh').isEnabled(), true);
+    });
+
+    await check('failed refresh preserves the last good events and retry recovers', '2026-10-26T12:00:00-04:00', 'timeGridDay', async page => {
+      await seedEvents(page);
+      page.calendarReply = route => route.fulfill({ status: 503, json: { error: 'provider unavailable' } });
+      await page.locator('#calendar-refresh').click();
+      await page.waitForFunction(() => calendarSyncState.phase === 'error');
+      assert.match(await page.locator('#calendar-sync-status').textContent(), /HTTP 503.*Showing saved events.*Refresh/);
+      assert.equal(await page.locator('.fc-event').isVisible(), true);
+      if (process.env.CALENDAR_TEST_SCREENSHOT_DIR) {
+        await page.addStyleTag({ url: 'https://fonts.googleapis.com/icon?family=Material+Icons' });
+        await page.evaluate(() => document.fonts.ready);
+        // Exercise the full toolbar with real family-filter markup as well.
+        await page.evaluate(() => {
+          document.getElementById('user-toggles').innerHTML = ['Riley', 'Taylor', 'Doug', 'Kelsey']
+            .map(name => `<button class="user-toggle active" type="button"><span class="user-toggle-initials">${name[0]}</span><span class="user-toggle-name">${name}</span></button>`).join('');
+        });
+        fs.mkdirSync(process.env.CALENDAR_TEST_SCREENSHOT_DIR, { recursive: true });
+        for (const [width, height] of [[1280, 800], [1024, 768], [1080, 1920]]) {
+          await page.setViewportSize({ width, height });
+          await page.clock.runFor(150);
+          const toolbarFits = await page.locator('.calendar-toolbar').evaluate(toolbar => {
+            const bounds = toolbar.getBoundingClientRect();
+            return [...toolbar.children].every(el => {
+              const rect = el.getBoundingClientRect();
+              return rect.right <= bounds.right + 1 && rect.bottom <= bounds.bottom + 1;
+            });
+          });
+          assert.equal(toolbarFits, true, 'Refresh controls and filters fit inside the toolbar');
+          await page.screenshot({ path: path.join(process.env.CALENDAR_TEST_SCREENSHOT_DIR, `calendar-error-${width}.png`) });
+        }
+      }
+      page.calendarReply = route => route.fulfill({ json: event('Recovered dinner') });
+      await page.locator('#calendar-refresh').click();
+      await page.waitForFunction(() => calendarSyncState.phase === 'ready');
+      assert.match(await page.locator('.fc-event').textContent(), /Recovered dinner/);
+    });
+
+    await check('stale calendar refreshes on return while retaining its events', '2026-10-26T12:00:00-04:00', 'timeGridDay', async page => {
+      await seedEvents(page);
+      const requests = page.calendarRequests;
+      await page.locator('[data-tab-target="chores-content"]').click();
+      await page.clock.setSystemTime(new Date('2026-10-26T12:06:00-04:00'));
+      await page.locator('[data-tab-target="calendar-content"]').click();
+      await page.waitForFunction(() => calendarSyncState.phase === 'ready');
+      assert.equal(page.calendarRequests, requests + 1);
+      assert.equal(await page.locator('.fc-event').isVisible(), true);
+    });
+
+    await check('a successful empty response explicitly clears old events', '2026-10-26T12:00:00-04:00', 'timeGridDay', async page => {
+      await seedEvents(page);
+      page.calendarReply = route => route.fulfill({ json: [] });
+      await page.locator('#calendar-refresh').click();
+      await page.waitForFunction(() => calendarSyncState.phase === 'ready');
+      assert.equal(await page.locator('.fc-event').count(), 0);
+      assert.match(await page.locator('#calendar-sync-status').textContent(), /No events in this period/);
+    });
+
+    await check('a stalled update times out and keeps saved events', '2026-10-26T12:00:00-04:00', 'timeGridDay', async page => {
+      await seedEvents(page);
+      page.calendarReply = () => {};
+      await page.locator('#calendar-refresh').click();
+      await page.clock.runFor(30001);
+      await page.waitForFunction(() => calendarSyncState.phase === 'error');
+      assert.match(await page.locator('#calendar-sync-status').textContent(), /timed out.*Showing saved events/);
+      assert.equal(await page.locator('.fc-event').isVisible(), true);
+      assert.equal(await page.locator('#calendar-refresh').isEnabled(), true);
+    });
+
+    await check('a failed new period never displays events from another period', '2026-10-26T12:00:00-04:00', 'timeGridDay', async page => {
+      await seedEvents(page);
+      page.calendarReply = route => route.fulfill({ status: 500, json: {} });
+      await page.evaluate(() => calendar.gotoDate('2026-11-12'));
+      await page.waitForFunction(() => calendarSyncState.phase === 'error');
+      assert.equal(await page.locator('.fc-event').count(), 0);
+      assert.doesNotMatch(await page.locator('#calendar-sync-status').textContent(), /Showing saved events/);
+    });
+
+    await check('frame replacement initializes a calendar attached to the new element', '2026-10-26T12:00:00-04:00', 'timeGridDay', async page => {
+      await seedEvents(page);
+      await page.locator('#calendar-content').evaluate((frame, html) => { frame.innerHTML = html; }, calendarHtml);
+      await page.evaluate(() => setupCalendar());
+      await page.waitForFunction(() => calendarSyncState.phase === 'ready');
+      assert.equal(await page.evaluate(() => calendar.el === document.getElementById('calendar')), true);
+      assert.equal(await page.locator('.fc-event').isVisible(), true);
+    });
+
+    await check('calendar discovery errors are visible and can be retried', '2026-10-26T12:00:00-04:00', 'timeGridDay', async page => {
+      await page.evaluate(() => { calendar.destroy(); calendar = null; document.getElementById('calendar').innerHTML = ''; });
+      await page.route('**/api/ha/calendars', route => route.fulfill({ status: 503, json: {} }));
+      await page.locator('#calendar-refresh').click();
+      await page.waitForFunction(() => calendarSyncState.phase === 'error');
+      assert.match(await page.locator('#calendar-sync-status').textContent(), /HTTP 503/);
+      assert.equal(await page.locator('#calendar-refresh').isEnabled(), true);
+      await page.unroute('**/api/ha/calendars');
+      await page.locator('#calendar-refresh').click();
+      await page.waitForFunction(() => calendarSyncState.phase === 'ready');
+      assert.equal(await page.locator('.fc-view-harness').count(), 1);
     });
     console.log(`${passed} calendar refresh checks passed.`);
   } finally { await browser.close(); }

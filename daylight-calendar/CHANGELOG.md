@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.9.46] - 2026-11-04
+
+Calendar tab switches reuse recently loaded events instead of fetching them again.
+A Refresh button forces an update, with visible loading, last-updated, empty and
+error states. Failed or timed-out updates retain the last successful events for
+the displayed period. Provider and discovery failures now report errors instead
+of appearing as empty calendars.
+
 ## [1.1.9.45] - 2026-11-04
 
 Tap a chore to open its assignment, reassignment, editing and movement controls.

@@ -10,6 +10,12 @@ let weatherPrecipitationUnit = '';
 let activeWeatherPopover = null;
 let calendar;
 let calendarCurrentDay = null;
+// Session-only snapshots: keep the last good result per range, including empty
+// ranges. Never persist private household events to browser storage.
+const calendarEventCache = new Map();
+const calendarEventRequests = new Map();
+let calendarFetchSequence = 0;
+let calendarSyncState = { phase: 'loading', message: 'Loading events…' };
 let clockTimer = null;
 let calendarSizeObserver = null;
 let calendarSizeAnimationFrame = null;
@@ -615,10 +621,8 @@ function initializeCalendarPage() {
     loadUserToggles().then(() => {
       if (calendar) calendar.refetchEvents();
     });
-    const hasCalendars = await refreshCalendarAvailability();
-    if (hasCalendars) {
-      setupCalendar();
-    }
+    initializeCalendarRefresh();
+    await refreshCalendarNow();
     await initializeSchoolMenuCalendar();
     await initializeDoorCheckCalendar();
     console.log('[INFO] Calendar page initialized');
@@ -4409,16 +4413,15 @@ function initializeSidebar() {
 
     if (target === 'calendar-content') {
       updateClock();
-      setTimeout(async () => {
-        const hasCalendars = await refreshCalendarAvailability();
-        if (!hasCalendars) return;
-        if (calendar) {
-          scheduleCalendarSizeUpdate();
-          calendar.refetchEvents();
-        } else {
-          setupCalendar();
-        }
-      }, 50);
+      // Resize as soon as the retained view becomes visible. A tab switch must
+      // not wait on calendar discovery or discard a recently loaded snapshot.
+      if (calendar && calendar.el === document.getElementById('calendar')) {
+        scheduleCalendarSizeUpdate();
+        const cached = calendarEventCache.get(getCalendarRangeKey(calendar.view));
+        if (!cached || Date.now() - cached.updatedAt >= CALENDAR_REFRESH_MS) calendar.refetchEvents();
+      } else if (document.getElementById('calendar')) {
+        void refreshCalendarNow();
+      }
     }
   };
 
@@ -4839,6 +4842,91 @@ function closeModal(modal) {
   window.setTimeout(() => void syncFaceRecognitionState(), 0);
 }
 
+function getCalendarRangeKey(range) {
+  return `${(range.start || range.activeStart).getTime()}:${(range.end || range.activeEnd).getTime()}`;
+}
+
+function setCalendarSyncState(phase, message) {
+  calendarSyncState = { phase, message };
+  const status = document.getElementById('calendar-sync-status');
+  if (status) {
+    status.textContent = message;
+    status.dataset.state = phase;
+    status.closest('.calendar-toolbar')?.classList.toggle('calendar-sync-error', phase === 'error');
+  }
+  const button = document.getElementById('calendar-refresh');
+  if (button) {
+    button.disabled = phase === 'loading';
+    button.querySelector('span').textContent = phase === 'loading' ? 'Refreshing…' : 'Refresh';
+  }
+}
+
+function initializeCalendarRefresh() {
+  const button = document.getElementById('calendar-refresh');
+  if (!button || button.dataset.initialized) return;
+  button.dataset.initialized = 'true';
+  button.addEventListener('click', () => void refreshCalendarNow());
+  setCalendarSyncState(calendarSyncState.phase, calendarSyncState.message);
+}
+
+async function fetchCalendarJson(url) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30000);
+  try {
+    const response = await fetch(url, { cache: 'no-store', signal: controller.signal });
+    if (!response.ok) throw new Error(`Calendar could not update (HTTP ${response.status}).`);
+    const result = await response.json();
+    if (!Array.isArray(result)) throw new Error('Calendar returned an invalid response.');
+    return result;
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error('Calendar update timed out.');
+    if (error instanceof TypeError) throw new Error('Calendar is unreachable. Check your connection.');
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function fetchCalendarSnapshot(range) {
+  const key = getCalendarRangeKey(range);
+  // Filter changes and wake/tab events may overlap. Share one request per range.
+  if (calendarEventRequests.has(key)) return calendarEventRequests.get(key);
+  const query = new URLSearchParams({ start: range.startStr, end: range.endStr });
+  const request = fetchCalendarJson(`api/calendar?${query}`)
+    .then(events => {
+      const snapshot = { events, updatedAt: Date.now() };
+      calendarEventCache.delete(key);
+      calendarEventCache.set(key, snapshot);
+      if (calendarEventCache.size > 8) calendarEventCache.delete(calendarEventCache.keys().next().value);
+      return snapshot;
+    })
+    .catch(error => {
+      console.error('[ERROR] Calendar update failed:', error);
+      const cached = calendarEventCache.get(key);
+      if (cached) return { ...cached, error: error.message };
+      throw error;
+    })
+    .finally(() => calendarEventRequests.delete(key));
+  calendarEventRequests.set(key, request);
+  return request;
+}
+
+let calendarAvailabilityRequest = null;
+async function refreshCalendarNow() {
+  initializeCalendarRefresh();
+  if (calendar && calendar.el === document.getElementById('calendar')) {
+    calendar.refetchEvents();
+    scheduleCalendarSizeUpdate();
+    return;
+  }
+  if (calendarAvailabilityRequest) return calendarAvailabilityRequest;
+  setCalendarSyncState('loading', 'Checking connected calendars…');
+  calendarAvailabilityRequest = refreshCalendarAvailability().then(hasCalendars => {
+    if (hasCalendars) setupCalendar();
+  }).finally(() => { calendarAvailabilityRequest = null; });
+  return calendarAvailabilityRequest;
+}
+
 function setupCalendar() {
   const calendarEl = document.getElementById('calendar');
   if (!calendarEl) {
@@ -4850,7 +4938,15 @@ function setupCalendar() {
     return;
   }
 
-  // Only initialize if not already initialized
+  // A Turbo frame reload replaces the element; an instance bound to the old
+  // element cannot render into the new frame.
+  if (calendar && calendar.el !== calendarEl) {
+    calendar.destroy();
+    calendar = null;
+    disconnectCalendarSizeObserver();
+  }
+
+  initializeCalendarRefresh();
   if (calendar) {
     console.log('[DEBUG] Calendar already initialized, updating size');
     scheduleCalendarSizeUpdate();
@@ -4861,14 +4957,13 @@ function setupCalendar() {
 
   // Check if FullCalendar is available
   if (typeof FullCalendar === 'undefined') {
-    console.error('[ERROR] FullCalendar library not loaded, retrying in 1000ms...');
-    setTimeout(() => {
-      setupCalendar();
-    }, 1000);
+    console.error('[ERROR] FullCalendar library not loaded');
+    setCalendarSyncState('error', 'Calendar could not start. Check your connection, then tap Refresh or reload the page.');
     return;
   }
 
   try {
+    if (!calendarEl.classList.contains('fc')) calendarEl.innerHTML = '';
     calendar = new FullCalendar.Calendar(calendarEl, {
       initialView: getStoredCalendarView(),
       headerToolbar: false,
@@ -4892,22 +4987,22 @@ function setupCalendar() {
       expandRows: true,
       loading: function (isLoading) {
         const el = document.getElementById('calendar');
-        if (el) el.classList.toggle('calendar-loading', !!isLoading);
+        if (el) el.setAttribute('aria-busy', String(isLoading));
       },
       events: function (fetchInfo, successCallback, failureCallback) {
-        const url = `api/calendar?start=${fetchInfo.startStr}&end=${fetchInfo.endStr}`;
-        fetch(url)
-          .then(res => {
-            if (!res.ok) throw new Error('Network response was not ok');
-            return res.json();
-          })
-          .then(events => {
+        const requestId = ++calendarFetchSequence;
+        const key = getCalendarRangeKey(fetchInfo);
+        const cached = calendarEventCache.get(key);
+        setCalendarSyncState('loading', cached ? 'Updating events…' : 'Loading events…');
+        fetchCalendarSnapshot(fetchInfo)
+          .then(snapshot => {
+            const events = snapshot.events;
             const filtered = events.filter(e => {
               // Labels and unassigned sources stay visible; profile toggles filter people only.
               const profileIds = Array.isArray(e.profileIds) ? e.profileIds : (e.userId ? [e.userId] : []);
               if (profileIds.length === 0 || !calendarUserFiltersReady) return true;
               return profileIds.some(profileId => activeCalendarUsers.has(profileId));
-            });
+            }).map(e => ({ ...e }));
 
             const neutralColor = getNeutralCalendarColor();
 
@@ -4937,10 +5032,21 @@ function setupCalendar() {
             });
 
             successCallback(filtered);
+            if (requestId === calendarFetchSequence) {
+              const updated = new Date(snapshot.updatedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+              const empty = events.length === 0 ? 'No events in this period. '
+                : filtered.length === 0 ? 'No events match the selected people. ' : '';
+              setCalendarSyncState(snapshot.error ? 'error' : 'ready', snapshot.error
+                ? `${snapshot.error} Showing saved events from ${updated}. Tap Refresh to retry.`
+                : `${empty}Updated ${updated}`);
+            }
           })
           .catch(err => {
             console.error('[ERROR] Failed to fetch calendar events:', err);
             failureCallback(err);
+            if (requestId === calendarFetchSequence) {
+              setCalendarSyncState('error', `${err.message} Tap Refresh to retry.`);
+            }
           });
       },
       eventClick: function (info) {
@@ -4957,9 +5063,6 @@ function setupCalendar() {
           }
         }
         updateCalendarTopbar();
-      },
-      loading: function (isLoading) {
-        console.log('[DEBUG] Calendar loading:', isLoading);
       },
       eventDisplay: 'block',
       dayMaxEvents: 3,
@@ -4994,12 +5097,13 @@ function setupCalendar() {
     console.error('[ERROR] Failed to initialize FullCalendar:', error);
     // Reset calendar variable so it can be retried
     calendar = null;
+    setCalendarSyncState('error', 'Calendar could not start. Tap Refresh to retry.');
 
     // Show error message in calendar container
     calendarEl.innerHTML = `
       <div style="padding: 20px; text-align: center; color: var(--md-error);">
         <h3>Calendar Error</h3>
-        <p>Failed to initialize calendar: ${error.message}</p>
+        <p>Failed to initialize calendar. Tap Retry to try again.</p>
         <button onclick="setupCalendar()" class="btn btn-primary">Retry</button>
       </div>
     `;
@@ -5171,12 +5275,10 @@ async function refreshCalendarAvailability() {
   if (!calendarEl) return false;
 
   try {
-    const response = await fetch('api/ha/calendars');
-    if (!response.ok) throw new Error('Failed to load connected calendars');
-    const calendars = await response.json();
+    const calendars = await fetchCalendarJson('api/ha/calendars');
     const hasCalendars = Array.isArray(calendars) && calendars.length > 0;
     const calendarFrame = calendarEl.closest('#calendar-content');
-    const toolbar = calendarFrame ? calendarFrame.querySelector('.calendar-toolbar') : null;
+    const toolbar = calendarFrame ? calendarFrame.querySelector('.calendar-users') : null;
     const footer = calendarFrame ? calendarFrame.querySelector('footer') : null;
 
     if (!hasCalendars) {
@@ -5189,6 +5291,9 @@ async function refreshCalendarAvailability() {
       if (toolbar) toolbar.hidden = true;
       if (footer) footer.hidden = true;
       calendarEl.classList.add('calendar-empty-container');
+      const title = document.getElementById('calendar-view-title');
+      if (title) title.textContent = 'Calendar';
+      setCalendarSyncState('ready', 'No calendars connected.');
       calendarEl.innerHTML = `
         <div class="calendar-empty-state">
           <i class="material-icons" aria-hidden="true">event_busy</i>
@@ -5214,7 +5319,8 @@ async function refreshCalendarAvailability() {
     return true;
   } catch (err) {
     console.error('[ERROR] Failed to check calendar availability:', err);
-    return true;
+    setCalendarSyncState('error', `${err.message} Tap Refresh to retry.`);
+    return false;
   }
 }
 

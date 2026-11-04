@@ -1967,10 +1967,11 @@ async function initializeApp() {
     return mappings;
   }
 
-  async function fetchCalendarData(range = getCalendarRange(), { quiet = false } = {}) {
+  async function fetchCalendarData(range = getCalendarRange(), { quiet = false, strict = false } = {}) {
     const calendarRange = getCalendarRange(range.start, range.end);
     let haEvents = [];
     let caldavEvents = [];
+    const sourceErrors = [];
 
     // In standalone mode, load mock data mixed with real CalDAV data
     if (isStandaloneDev) {
@@ -1985,9 +1986,10 @@ async function initializeApp() {
 
       // Try to fetch REAL CalDAV events first
       try {
-        caldavEvents = await caldavService.fetchAllEvents(calendarRange, { quiet });
+        caldavEvents = await caldavService.fetchAllEvents(calendarRange, { quiet, strict });
         if (!quiet) console.log(`[INFO] (Standalone) Fetched ${caldavEvents.length} Real CalDAV events`);
       } catch (error) {
+        sourceErrors.push('Connected calendars could not update.');
         if (!quiet) console.error('[ERROR] Error fetching Real CalDAV events in standalone mode:', error.message);
         // Fallback to mock events ONLY if real fetch fails completely and we have no accounts?
         // Actually, let's just log it. If the user wants real CalDAV, they need to connect.
@@ -2010,6 +2012,7 @@ async function initializeApp() {
         }));
         if (!quiet) console.log('[INFO] Successfully fetched HA calendar data.');
       } catch (error) {
+        sourceErrors.push('Home Assistant calendar could not update.');
         if (!quiet) console.error('[ERROR] Error fetching HA calendar data:', error.message);
       }
     }
@@ -2017,13 +2020,15 @@ async function initializeApp() {
     // Fetch CalDAV events
     if (!isStandaloneDev) {
       try {
-        caldavEvents = await caldavService.fetchAllEvents(calendarRange, { quiet });
+        caldavEvents = await caldavService.fetchAllEvents(calendarRange, { quiet, strict });
         if (!quiet) console.log(`[INFO] Fetched ${caldavEvents.length} CalDAV events`);
       } catch (error) {
+        sourceErrors.push('Connected calendars could not update.');
         if (!quiet) console.error('[ERROR] Error fetching CalDAV events:', error.message);
       }
     }
 
+    if (strict && sourceErrors.length) throw new Error(sourceErrors.join(' '));
     const mergedEvents = [...haEvents, ...caldavEvents];
     const userMappings = readUserMappings();
     const calendarSettings = readCalendarSettings();
@@ -2308,6 +2313,7 @@ async function initializeApp() {
   async function fetchHaCalendars() {
     let haCalendars = [];
     let caldavCalendars = [];
+    let discoveryFailed = false;
 
     if (isStandaloneDev) {
       haCalendars = [
@@ -2345,6 +2351,7 @@ async function initializeApp() {
             readOnly: false
           }));
       } catch (err) {
+        discoveryFailed = true;
         console.error('Failed to fetch HA calendars:', err);
       }
 
@@ -2372,10 +2379,14 @@ async function initializeApp() {
           });
         });
       } catch (err) {
+        discoveryFailed = true;
         console.error('Failed to fetch CalDAV calendars:', err);
       }
     }
 
+    if (discoveryFailed && haCalendars.length + caldavCalendars.length === 0) {
+      throw new Error('Connected calendars could not be checked.');
+    }
     return [...haCalendars, ...caldavCalendars];
   }
 
@@ -3252,9 +3263,10 @@ async function initializeApp() {
 
   // API endpoint for calendar data
   app.get('/api/calendar', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     try {
       const range = getCalendarRange(req.query.start, req.query.end);
-      const calendarData = await fetchCalendarData(range);
+      const calendarData = await fetchCalendarData(range, { strict: true });
       res.json(calendarData);
     } catch (error) {
       console.error('[ERROR] Error in /api/calendar endpoint:', error.message);

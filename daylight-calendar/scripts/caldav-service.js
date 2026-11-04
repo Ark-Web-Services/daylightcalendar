@@ -270,7 +270,7 @@ function resolveRange(range) {
     return { start, end };
 }
 
-async function fetchAllEvents(range, { quiet = false } = {}) {
+async function fetchAllEvents(range, { quiet = false, strict = false } = {}) {
     const accounts = loadAccounts();
     const accountIds = Object.keys(accounts);
 
@@ -281,6 +281,7 @@ async function fetchAllEvents(range, { quiet = false } = {}) {
     const { start, end } = resolveRange(range);
 
     const allEvents = [];
+    let failed = false;
 
     for (const accountId of accountIds) {
         const account = accounts[accountId];
@@ -320,14 +321,19 @@ async function fetchAllEvents(range, { quiet = false } = {}) {
                         }
                     }
                 } catch (calErr) {
+                    failed = true;
                     if (!quiet) console.error(`[CalDAV] Error fetching events from calendar ${cal.displayName}:`, calErr.message);
                 }
             }
         } catch (accErr) {
+            failed = true;
             if (!quiet) console.error(`[CalDAV] Error fetching events for account ${account.appleId}:`, accErr);
         }
     }
 
+    // The interactive calendar must distinguish an empty period from a failed
+    // provider. Other callers may still opt into the historical partial result.
+    if (strict && failed) throw new Error('One or more connected calendars could not update.');
     if (!quiet) console.log(`[CalDAV] Fetched ${allEvents.length} events from ${accountIds.length} account(s) between ${start.toISOString()} and ${end.toISOString()}`);
     return allEvents;
 }
