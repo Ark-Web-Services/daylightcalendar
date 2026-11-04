@@ -255,7 +255,7 @@ function setupChoreBoardControls(board, chores) {
     if (!cards.length) {
       const empty = document.createElement('p');
       empty.className = 'chore-lane-empty';
-      empty.textContent = lane.dataset.lane === 'completed' && !showCompletedChores ? 'Completed chores are hidden.' : 'Drop a chore here, or use Move to.';
+      empty.textContent = lane.dataset.lane === 'completed' && !showCompletedChores ? 'Completed chores are hidden.' : hiddenChoreProfileIds.size ? 'No matching chores. Turn on a name above or choose Everyone.' : 'Drop a chore here, or open a chore to move it.';
       content.append(empty);
     }
   }

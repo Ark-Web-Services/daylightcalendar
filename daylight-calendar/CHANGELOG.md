@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.9.44] - 2026-11-04
+
+Names at the top of the Chore Board now toggle each person’s chores on and off.
+Checkmarks show which people are enabled; Everyone restores all people. Filtering
+updates immediately, keeps unassigned chores visible, supports keyboard activation,
+and preserves selections when chores or star balances refresh. Reward redemption
+remains a separate action.
+
 ## [1.1.9.43] - 2026-10-30
 
 Unassigned chores now start in Up for Grabs. Assign or reassign a person from any

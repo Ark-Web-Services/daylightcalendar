@@ -56,8 +56,13 @@
     </div>
   </div>
 
-  <section class="stars-rewards" aria-label="Household stars and today’s routines">
-    <div id="stars-rewards-content" class="stars-rewards-content" aria-live="polite"></div>
+  <section class="stars-rewards" aria-label="Chore filters, household stars and today’s routines">
+    <div class="chore-filter-toolbar">
+      <p id="chore-filter-help">Tap a name to show or hide their chores. Unassigned chores stay visible.</p>
+      <button type="button" id="chore-filter-everyone" class="chore-filter-everyone" aria-pressed="true" aria-controls="chore-board">Everyone</button>
+      <span id="chore-filter-status" role="status" aria-live="polite" aria-atomic="true"></span>
+    </div>
+    <div id="stars-rewards-content" class="stars-rewards-content" role="group" aria-label="Show chores by person"></div>
     <div id="routines-content" class="routines-content" aria-live="polite"></div>
   </section>
 

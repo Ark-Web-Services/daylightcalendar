@@ -44,6 +44,9 @@ let receiptUploadRequest = null;
 const RECEIPT_CATEGORIES = ['produce', 'dairy', 'meat', 'bakery', 'pantry', 'frozen', 'snacks', 'drinks', 'household', 'other'];
 let choreProfiles = [];
 let choreRewards = [];
+// Session-only filters: new profiles are visible by default.
+const hiddenChoreProfileIds = new Set();
+let choreBoardSnapshot = null;
 let pendingStarAwards = [];
 let pendingRewardRedemption = null;
 let showCompletedChores = true;
@@ -5576,86 +5579,8 @@ async function fetchAndDisplayChores() {
     const chores = data.items || [];
     const entityId = data.entityId;
 
-    // Create kanban board lanes
-    // HA Todo items have status: 'needs_action' or 'completed'
-    const lanes = [
-      { id: 'up-for-grabs', title: 'Up for Grabs', chores: chores.filter(chore => chore.status === 'needs_action' && chore.upForGrabs === true && !(chore.assignedProfileIds || []).length) },
-      { id: 'needs_action', title: 'To Do', chores: chores.filter(chore => chore.status === 'needs_action' && !(chore.upForGrabs === true && !(chore.assignedProfileIds || []).length)) },
-      { id: 'completed', title: 'Done', chores: chores.filter(chore => chore.status === 'completed') }
-    ];
-
-    let boardHTML = '';
-    lanes.forEach(lane => {
-      const laneChores = lane.chores.filter(chore => showCompletedChores || lane.id !== 'completed');
-
-      boardHTML += `
-        <div class="kanban-lane" data-lane="${lane.id}">
-          <div class="lane-header">
-            <h3>${lane.title}</h3>
-            <span class="lane-count">${laneChores.length}</span>
-          </div>
-          <div class="lane-content">
-            ${laneChores.map(chore => `
-              <article class="chore-card" data-chore-id="${escapeHtml(chore.uid || chore.summary)}" data-status="${escapeHtml(chore.status)}" tabindex="0" aria-label="View details for ${escapeHtml(chore.summary)}">
-                <div class="chore-header">
-                  <div class="chore-title">${escapeHtml(chore.summary)}</div>
-                  <button type="button" class="chore-toggle-btn" data-chore-toggle data-chore-id="${escapeHtml(chore.uid || chore.summary)}" data-status="${escapeHtml(chore.status)}" data-entity-id="${escapeHtml(entityId || '')}" aria-label="${chore.status === 'completed' ? 'Mark incomplete' : 'Mark complete'}: ${escapeHtml(chore.summary)}">
-                    <i class="material-icons">${chore.status === 'completed' ? 'check_box' : 'check_box_outline_blank'}</i>
-                  </button>
-                </div>
-                <div class="chore-meta">
-                  ${renderChoreProfiles(chore.assignedProfileIds || [])}
-                  <span class="chore-stars"><i class="material-icons" aria-hidden="true">stars</i> ${Number(chore.starValue) || 1}</span>
-                  ${(chore.dueDate || chore.due) ? `<span class="chore-due">Due: ${escapeHtml(formatChoreDueDate(chore.dueDate || chore.due))}</span>` : ''}
-                  ${renderChoreProgress(chore)}
-                </div>
-              </article>
-            `).join('')}
-          </div>
-        </div>
-      `;
-    });
-
-    choreBoard.innerHTML = boardHTML;
-    console.log('[INFO] Chore board populated with real data');
-    choreBoard.onclick = async event => {
-      if (event.target.closest('[data-chore-actions], .chore-drag-handle')) return;
-      const claimButton = event.target.closest('[data-claim-chore]');
-      if (claimButton) return openClaimChore(claimButton.dataset.claimChore, chores.find(chore => chore.uid === claimButton.dataset.claimChore));
-      const releaseButton = event.target.closest('[data-release-chore]');
-      if (releaseButton) {
-        releaseButton.disabled = true;
-        try { await choreRequest(`api/chores/${encodeURIComponent(releaseButton.dataset.releaseChore)}/release`, { method: 'POST' }); await fetchAndDisplayChores(); } catch (error) { releaseButton.disabled = false; }
-        return;
-      }
-      const button = event.target.closest('[data-chore-toggle]');
-      if (button) {
-        const newStatus = button.dataset.status === 'completed' ? 'needs_action' : 'completed';
-        button.disabled = true;
-        try {
-          const response = await fetch(`api/chores/${encodeURIComponent(button.dataset.choreId)}`, {
-            method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ status: newStatus, entityId: button.dataset.entityId })
-          });
-          if (!response.ok) throw new Error('Unable to update this chore');
-          await fetchAndDisplayChores();
-        } catch (error) {
-          console.error('Error updating chore:', error);
-          button.disabled = false;
-        }
-        return;
-      }
-
-      const card = event.target.closest('.chore-card');
-      if (card) openChoreDetail(chores.find(chore => (chore.uid || chore.summary) === card.dataset.choreId), entityId);
-    };
-    choreBoard.onkeydown = event => {
-      const card = event.target.closest('.chore-card');
-      if (!card || event.target !== card || !['Enter', ' '].includes(event.key)) return;
-      event.preventDefault();
-      openChoreDetail(chores.find(chore => (chore.uid || chore.summary) === card.dataset.choreId), entityId);
-    };
-    setupChoreBoardControls(choreBoard, chores, entityId);
+    choreBoardSnapshot = { chores, entityId };
+    renderChoreBoard(chores, entityId);
     loadStarsAndRewards();
     loadRoutines();
 
@@ -5663,6 +5588,128 @@ async function fetchAndDisplayChores() {
     console.error('[ERROR] Error fetching chores:', error);
     choreBoard.innerHTML = `<div class="error-message">Failed to load chores: ${escapeHtml(error.message)}</div>`;
   }
+}
+
+function choreMatchesProfileFilter(chore) {
+  const assigned = chore.assignedProfileIds || [];
+  return !assigned.length || assigned.some(id => !hiddenChoreProfileIds.has(id));
+}
+
+function renderChoreBoard(allChores, entityId) {
+  const choreBoard = document.getElementById('chore-board');
+  if (!choreBoard) return;
+  const chores = allChores.filter(choreMatchesProfileFilter);
+  // Create kanban board lanes
+  // HA Todo items have status: 'needs_action' or 'completed'
+  const lanes = [
+    { id: 'up-for-grabs', title: 'Up for Grabs', chores: chores.filter(chore => chore.status === 'needs_action' && chore.upForGrabs === true && !(chore.assignedProfileIds || []).length) },
+    { id: 'needs_action', title: 'To Do', chores: chores.filter(chore => chore.status === 'needs_action' && !(chore.upForGrabs === true && !(chore.assignedProfileIds || []).length)) },
+    { id: 'completed', title: 'Done', chores: chores.filter(chore => chore.status === 'completed') }
+  ];
+
+  let boardHTML = '';
+  lanes.forEach(lane => {
+    const laneChores = lane.chores.filter(chore => showCompletedChores || lane.id !== 'completed');
+
+    boardHTML += `
+      <div class="kanban-lane" data-lane="${lane.id}">
+        <div class="lane-header">
+          <h3>${lane.title}</h3>
+          <span class="lane-count">${laneChores.length}</span>
+        </div>
+        <div class="lane-content">
+          ${laneChores.map(chore => `
+            <article class="chore-card" data-chore-id="${escapeHtml(chore.uid || chore.summary)}" data-status="${escapeHtml(chore.status)}" tabindex="0" aria-label="View details for ${escapeHtml(chore.summary)}">
+              <div class="chore-header">
+                <div class="chore-title">${escapeHtml(chore.summary)}</div>
+                <button type="button" class="chore-toggle-btn" data-chore-toggle data-chore-id="${escapeHtml(chore.uid || chore.summary)}" data-status="${escapeHtml(chore.status)}" data-entity-id="${escapeHtml(entityId || '')}" aria-label="${chore.status === 'completed' ? 'Mark incomplete' : 'Mark complete'}: ${escapeHtml(chore.summary)}">
+                  <i class="material-icons">${chore.status === 'completed' ? 'check_box' : 'check_box_outline_blank'}</i>
+                </button>
+              </div>
+              <div class="chore-meta">
+                ${renderChoreProfiles(chore.assignedProfileIds || [])}
+                <span class="chore-stars"><i class="material-icons" aria-hidden="true">stars</i> ${Number(chore.starValue) || 1}</span>
+                ${(chore.dueDate || chore.due) ? `<span class="chore-due">Due: ${escapeHtml(formatChoreDueDate(chore.dueDate || chore.due))}</span>` : ''}
+                ${renderChoreProgress(chore)}
+              </div>
+            </article>
+          `).join('')}
+        </div>
+      </div>
+    `;
+  });
+
+  choreBoard.innerHTML = boardHTML;
+  console.log('[INFO] Chore board populated with real data');
+  choreBoard.onclick = async event => {
+    if (event.target.closest('[data-chore-actions], .chore-drag-handle')) return;
+    const claimButton = event.target.closest('[data-claim-chore]');
+    if (claimButton) return openClaimChore(claimButton.dataset.claimChore, chores.find(chore => chore.uid === claimButton.dataset.claimChore));
+    const releaseButton = event.target.closest('[data-release-chore]');
+    if (releaseButton) {
+      releaseButton.disabled = true;
+      try { await choreRequest(`api/chores/${encodeURIComponent(releaseButton.dataset.releaseChore)}/release`, { method: 'POST' }); await fetchAndDisplayChores(); } catch (error) { releaseButton.disabled = false; }
+      return;
+    }
+    const button = event.target.closest('[data-chore-toggle]');
+    if (button) {
+      const newStatus = button.dataset.status === 'completed' ? 'needs_action' : 'completed';
+      button.disabled = true;
+      try {
+        const response = await fetch(`api/chores/${encodeURIComponent(button.dataset.choreId)}`, {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: newStatus, entityId: button.dataset.entityId })
+        });
+        if (!response.ok) throw new Error('Unable to update this chore');
+        await fetchAndDisplayChores();
+      } catch (error) {
+        console.error('Error updating chore:', error);
+        button.disabled = false;
+      }
+      return;
+    }
+
+    const card = event.target.closest('.chore-card');
+    if (card) openChoreDetail(chores.find(chore => (chore.uid || chore.summary) === card.dataset.choreId), entityId);
+  };
+  choreBoard.onkeydown = event => {
+    const card = event.target.closest('.chore-card');
+    if (!card || event.target !== card || !['Enter', ' '].includes(event.key)) return;
+    event.preventDefault();
+    openChoreDetail(chores.find(chore => (chore.uid || chore.summary) === card.dataset.choreId), entityId);
+  };
+  setupChoreBoardControls(choreBoard, chores.filter(chore => showCompletedChores || chore.status !== 'completed'), entityId);
+  updateChoreProfileFilters();
+}
+
+function updateChoreProfileFilters() {
+  const content = document.getElementById('stars-rewards-content');
+  if (!content) return;
+  content.querySelectorAll('[data-chore-profile-filter]').forEach(button => {
+    const active = !hiddenChoreProfileIds.has(button.dataset.choreProfileFilter);
+    button.setAttribute('aria-pressed', String(active));
+    button.closest('.profile-stars').classList.toggle('is-filtered-out', !active);
+    button.querySelector('.chore-filter-check').textContent = active ? 'check_box' : 'check_box_outline_blank';
+  });
+  const everyone = document.getElementById('chore-filter-everyone');
+  everyone?.setAttribute('aria-pressed', String(!hiddenChoreProfileIds.size));
+  const status = document.getElementById('chore-filter-status');
+  if (status && choreBoardSnapshot) {
+    const count = choreBoardSnapshot.chores.filter(chore => choreMatchesProfileFilter(chore) && (showCompletedChores || chore.status !== 'completed')).length;
+    const selected = choreProfiles.filter(profile => !hiddenChoreProfileIds.has(profile.id)).length;
+    status.textContent = `${count} ${count === 1 ? 'chore' : 'chores'} shown · ${!hiddenChoreProfileIds.size ? 'Everyone' : !selected ? 'Unassigned only' : `${selected} of ${choreProfiles.length} people`}`;
+  }
+}
+function toggleChoreProfileFilter(profileId) {
+  const board = document.getElementById('chore-board');
+  if (board?.dataset.dragging === 'true' || board?.dataset.moving === 'true') return;
+  if (profileId === null) hiddenChoreProfileIds.clear();
+  else if (hiddenChoreProfileIds.has(profileId)) hiddenChoreProfileIds.delete(profileId);
+  else hiddenChoreProfileIds.add(profileId);
+  choreLanePages.clear();
+  choreBoardFocusUid = null;
+  if (choreBoardSnapshot) renderChoreBoard(choreBoardSnapshot.chores, choreBoardSnapshot.entityId);
+  else updateChoreProfileFilters();
 }
 
 function formatChoreDueDate(value) {
@@ -5792,18 +5839,32 @@ function renderStarsAndRewards(profiles) {
   const content = document.getElementById('stars-rewards-content');
   if (!content) return;
   if (!profiles.length) {
+    hiddenChoreProfileIds.clear();
     content.innerHTML = '<p class="stars-empty">Add a profile before awarding stars.</p>';
+    if (choreBoardSnapshot) renderChoreBoard(choreBoardSnapshot.chores, choreBoardSnapshot.entityId);
     return;
   }
+  const focused = content.contains(document.activeElement) ? document.activeElement : null;
+  const focusProfileId = focused?.dataset.choreProfileFilter;
+  const focusRewardId = focused?.dataset.rewardId;
+  const validIds = new Set(profiles.map(profile => profile.id));
+  let filtersChanged = false;
+  hiddenChoreProfileIds.forEach(id => {
+    if (!validIds.has(id)) { hiddenChoreProfileIds.delete(id); filtersChanged = true; }
+  });
   const profilesMarkup = profiles.map(profile => {
     const balance = Number(profile.balance) || 0;
     const redeemableReward = choreRewards.filter(reward => balance >= reward.starCost).at(-1);
     const profileColor = getValidCalendarColor(profile.color);
     return `<article class="profile-stars" style="--profile-color:${escapeHtml(profileColor)};--profile-text-color:${escapeHtml(getReadableCalendarTextColor(profileColor))}">
-      <div class="profile-stars-summary"><span class="profile-stars-initials">${escapeHtml(getProfileInitials(profile.name))}</span><span class="profile-stars-name">${escapeHtml(profile.name || 'Unnamed')}</span><span class="profile-stars-balance">★${balance}</span>${redeemableReward ? `<button type="button" class="profile-stars-redeem" data-reward-id="${escapeHtml(redeemableReward.id)}" data-profile-id="${escapeHtml(profile.id)}" aria-label="Redeem ${escapeHtml(redeemableReward.name)} for ${escapeHtml(profile.name || 'this profile')}"><i class="material-icons" aria-hidden="true">card_giftcard</i></button>` : ''}</div>
+      <div class="profile-stars-summary"><button type="button" class="chore-profile-filter" data-chore-profile-filter="${escapeHtml(profile.id)}" aria-pressed="${!hiddenChoreProfileIds.has(profile.id)}" aria-controls="chore-board" aria-describedby="chore-filter-help" aria-label="Show chores for ${escapeHtml(profile.name || 'Unnamed')}"><i class="material-icons chore-filter-check" aria-hidden="true">${hiddenChoreProfileIds.has(profile.id) ? 'check_box_outline_blank' : 'check_box'}</i><span class="profile-stars-initials" aria-hidden="true">${escapeHtml(getProfileInitials(profile.name))}</span><span class="profile-stars-name">${escapeHtml(profile.name || 'Unnamed')}</span><span class="profile-stars-balance" aria-label="${balance} stars">★${balance}</span></button>${redeemableReward ? `<button type="button" class="profile-stars-redeem" data-reward-id="${escapeHtml(redeemableReward.id)}" data-profile-id="${escapeHtml(profile.id)}" aria-label="Redeem ${escapeHtml(redeemableReward.name)} for ${escapeHtml(profile.name || 'this profile')}"><i class="material-icons" aria-hidden="true">card_giftcard</i></button>` : ''}</div>
     </article>`;
   }).join('');
   content.innerHTML = profilesMarkup + (choreRewards.length ? '' : '<p class="stars-rewards-empty">No rewards yet.</p>');
+  updateChoreProfileFilters();
+  if (filtersChanged && choreBoardSnapshot) renderChoreBoard(choreBoardSnapshot.chores, choreBoardSnapshot.entityId);
+  if (focusProfileId !== undefined) [...content.querySelectorAll('[data-chore-profile-filter]')].find(button => button.dataset.choreProfileFilter === focusProfileId)?.focus();
+  else if (focusRewardId) [...content.querySelectorAll('[data-reward-id]')].find(button => button.dataset.rewardId === focusRewardId && button.dataset.profileId === focused.dataset.profileId)?.focus();
 }
 
 function setupStarsAndRewardsHandlers() {
@@ -5823,7 +5884,10 @@ function setupStarsAndRewardsHandlers() {
   document.getElementById('chore-settings-button').onclick = openChoreSettings;
   document.getElementById('new-reward-button').onclick = () => openRewardForm();
 
+  document.getElementById('chore-filter-everyone')?.addEventListener('click', () => toggleChoreProfileFilter(null));
   if (rewardContent) rewardContent.onclick = async event => {
+    const filterButton = event.target.closest('[data-chore-profile-filter]');
+    if (filterButton) return toggleChoreProfileFilter(filterButton.dataset.choreProfileFilter);
     const rewardButton = event.target.closest('.profile-stars-redeem');
     if (!rewardButton) return;
     const reward = choreRewards.find(candidate => candidate.id === rewardButton.dataset.rewardId);
